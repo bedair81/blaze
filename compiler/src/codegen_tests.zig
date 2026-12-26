@@ -35,6 +35,7 @@ comptime {
     _ = @import("codegen/regalloc_check_test.zig");
     _ = @import("codegen/regalloc_decode_test.zig");
     _ = @import("codegen/rotations.zig");
+    _ = @import("codegen/splits.zig");
     _ = @import("codegen/splits_test.zig");
     _ = @import("codegen/tests/execution.zig");
     _ = @import("codegen/tests/fields.zig");
@@ -60,8 +61,14 @@ comptime {
     _ = @import("codegen/webs.zig");
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");
+    _ = @import("codegen/x86_64/avx2_pair.zig");
+    _ = @import("codegen/x86_64/enc_evex.zig");
+    _ = @import("codegen/x86_64/enc_sse.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");
+    _ = @import("codegen/x86_64/module.zig");
+    _ = @import("codegen/x86_64/peephole.zig");
     _ = @import("codegen/x86_64/processor.zig");
+    _ = @import("codegen/x86_64/regalloc_decode.zig");
     _ = @import("codegen/x86_64/scalar.zig");
     _ = @import("codegen/x86_64/vendor.zig");
     _ = @import("codegen/x86_64_tests.zig");
