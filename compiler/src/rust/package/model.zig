@@ -42,18 +42,21 @@ pub const Lint = enum {
     overflowing_literals,
     /// `mut` before a parameter of a trait's function that has no body.
     patterns_in_fns_without_body,
+    /// `#[repr(u8, u16)]`.
+    conflicting_repr_hints,
 
-    /// The name with which it is allowed or denied beside others.
-    fn group(lint: Lint) ?S {
+    /// Whether it names what rustc means to refuse for good one day. rustc then has it in the group of that name, and
+    /// also speaks of it in what a macro of another crate writes.
+    pub fn futureIncompatible(lint: Lint) bool {
         return switch (lint) {
-            .overflowing_literals => null,
-            .patterns_in_fns_without_body => "future_incompatible",
+            .overflowing_literals => false,
+            .patterns_in_fns_without_body, .conflicting_repr_hints => true,
         };
     }
 
     /// Whether `name` is its own or that of its group. A manifest can write it with hyphens.
     pub fn answers(lint: Lint, name: S) bool {
-        return same(name, @tagName(lint)) or same(name, lint.group() orelse return false);
+        return same(name, @tagName(lint)) or (lint.futureIncompatible() and same(name, "future_incompatible"));
     }
 
     fn same(written: S, name: S) bool {
@@ -215,11 +218,17 @@ pub const Options = struct {
 test "rust.package each ruling of the lints has a number of its own" {
     var seen: std.StaticBitSet(256) = .empty;
     seen.set((Lints{ .capped = {} }).code());
-    for (enums.values(Ruling)) |x| {
-        for (enums.values(Ruling)) |y| {
-            const lints: Lints = .{ .ruled = .init(.{ .overflowing_literals = x, .patterns_in_fns_without_body = y }) };
-            try std.testing.expect(!seen.isSet(lints.code()));
-            seen.set(lints.code());
+    const rulings = enums.values(Ruling);
+    // Each digit of the number is the ruling of one lint.
+    for (0..try std.math.powi(usize, rulings.len, enums.values(Lint).len)) |number| {
+        var ruled: std.EnumArray(Lint, Ruling) = undefined;
+        var rest = number;
+        for (&ruled.values) |*ruling| {
+            ruling.* = rulings[rest % rulings.len];
+            rest /= rulings.len;
         }
+        const lints: Lints = .{ .ruled = ruled };
+        try std.testing.expect(!seen.isSet(lints.code()));
+        seen.set(lints.code());
     }
 }
