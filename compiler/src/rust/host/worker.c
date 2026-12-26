@@ -379,8 +379,8 @@ int main(int argc, char **argv) {
     argc--;
     if (confined) return guest(argc, argv, &limits);
     const int tool = is_tool(argc, argv);
-    // Every guest that runs counts here, whoever started it.
     const unsigned long long takes = limits.memory < TAKES_BYTES_MAX ? limits.memory : TAKES_BYTES_MAX;
+    // Every guest that runs counts here, whoever started it.
     for (int waits = 0; available() < takes + SPARE; waits++) {
         if (waits == 600) return 75;
         usleep(100000);

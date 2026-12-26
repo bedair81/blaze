@@ -937,11 +937,12 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     }
 }
 
-test "rust.host with 16 GB a C compiler starts from 5.5 GB ready, and with 4 GB a script from 1.25" {
+test "rust.host with 16 GB or more a C compiler starts from 5.5 GB ready, and with 4 GB a script from 1.25" {
     const gb = 1 << 30;
     // `Limits.tool` and `Limits.program` of the driver.
     for ([_]struct { u64, u64, u64 }{
         .{ 4 * gb, 16 * gb, 11 * gb / 2 },
+        .{ 4 * gb, 64 * gb, 11 * gb / 2 },
         .{ gb / 4, 4 * gb, 5 * gb / 4 },
     }) |case| {
         try testing.expect(enough(case[0], case[1], case[2]));
