@@ -669,7 +669,7 @@ pub fn run(a: A, job: Job) !Status {
     assert(job.limits.processes > 0);
     assert(job.limits.processes <= linux_tree.max);
     const parent = linux.getppid();
-    try room(@min(job.limits.memory, takes_max));
+    try room(job.limits.memory);
     const subreaper = 36;
     if (linux.errno(linux.prctl(subreaper, 1, 0, 0, 0)) != .SUCCESS) return error.HostConfinement;
     const act: linux.Sigaction = .{ .handler = .{ .handler = stop }, .mask = linux.sigemptyset(), .flags = 0 };
@@ -716,24 +716,25 @@ pub fn run(a: A, job: Job) !Status {
 /// A run waits for as much memory as its limit, but for no more than this, as in worker.c. The limit of a tool has room
 /// for one large source file, and most runs take far less. The most that was measured, on 8 cores, is 1504 MiB, for the
 /// first C++ program that a script links, because Zig then compiles its C++ library. All of SQLite in one file takes 859.
-const takes_max = 3 << 29;
+const takes_bytes_max = 3 << 29;
 
-/// Whether a run that takes so much starts on a machine that has `all` bytes of memory, `free` of them ready.
-fn enough(takes: u64, all: u64, free: u64) bool {
+/// Whether a run with this limit starts on a machine that has `all` bytes of memory, `free` of them ready.
+fn enough(limit: u64, all: u64, free: u64) bool {
     // What the person's own programs keep, at most.
     const spare = 4 << 30;
+    const takes: u64 = @min(limit, takes_bytes_max);
     return free >= takes + @min(spare, all / 4);
 }
 
-/// Waits until so many bytes are ready for a new run, as the system estimates it. Every guest that runs counts, whoever
+/// Waits until a new run with this limit has room, as the system estimates it. Every guest that runs counts, whoever
 /// started it.
-fn room(takes: u64) !void {
+fn room(limit: u64) !void {
     for (0..600) |_| {
         var text: [4096]u8 = undefined;
         const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
         const all = number(said, "MemTotal:") orelse return error.HostMemoryUnknown;
         const free = number(said, "MemAvailable:") orelse return error.HostMemoryUnknown;
-        if (enough(takes, all, free)) return;
+        if (enough(limit, all, free)) return;
         const pause = linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
         _ = linux.nanosleep(&pause, null);
     }
@@ -943,9 +944,8 @@ test "rust.host with 16 GB a C compiler starts from 5.5 GB ready, and with 4 GB 
         .{ 4 * gb, 16 * gb, 11 * gb / 2 },
         .{ gb / 4, 4 * gb, 5 * gb / 4 },
     }) |case| {
-        const takes = @min(case[0], takes_max);
-        try testing.expect(enough(takes, case[1], case[2]));
-        try testing.expect(!enough(takes, case[1], case[2] - 1));
+        try testing.expect(enough(case[0], case[1], case[2]));
+        try testing.expect(!enough(case[0], case[1], case[2] - 1));
     }
 }
 

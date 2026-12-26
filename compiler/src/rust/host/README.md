@@ -30,7 +30,7 @@ be left. It samples, so processor time misses a process that lives under 2 ms. T
 no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work. Seconds in which neither it
 nor a tool works end one that sleeps for ever, so a loaded machine refuses nothing.
 
-Before a run starts, its worker waits up to a minute for memory: for the limit of the run or 1.5 GB (`takes_max`), whichever is
+Before a run starts, its worker waits up to a minute for memory: for the limit of the run or 1.5 GB (`takes_bytes_max`), whichever is
 less, and for what the person's own programs keep, which is 4 GB on macOS and a quarter of the machine, at most 4 GB, on Linux.
 After that the script is refused with `HostMachineBusy`.
 

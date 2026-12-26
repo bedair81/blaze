@@ -20,8 +20,8 @@ enum { ROOM = 256, TOOL_ROOM = 256, NEAR = 64, MAX_PROCESSES = 1024 };
 // What the person's own programs keep.
 #define SPARE (4ull << 30)
 
-// A run waits for as much memory as its limit, but for no more than this: `takes_max` in linux_worker.zig says why.
-#define TAKES_MAX (3ull << 29)
+// A run waits for as much memory as its limit, but for no more than this: `takes_bytes_max` in linux_worker.zig says why.
+#define TAKES_BYTES_MAX (3ull << 29)
 
 enum { RUN_NAME = 64 };
 
@@ -380,7 +380,7 @@ int main(int argc, char **argv) {
     if (confined) return guest(argc, argv, &limits);
     const int tool = is_tool(argc, argv);
     // Every guest that runs counts here, whoever started it.
-    const unsigned long long takes = limits.memory < TAKES_MAX ? limits.memory : TAKES_MAX;
+    const unsigned long long takes = limits.memory < TAKES_BYTES_MAX ? limits.memory : TAKES_BYTES_MAX;
     for (int waits = 0; available() < takes + SPARE; waits++) {
         if (waits == 600) return 75;
         usleep(100000);

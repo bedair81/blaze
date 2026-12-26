@@ -82,7 +82,8 @@ pub const Limits = struct {
     /// that waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
     wall: u64,
     all: u64,
-    /// Resident bytes. The worker waits until the machine has as many, or 1.5 GB if that is less.
+    /// Resident bytes. The worker waits until the machine has as many, but for no more than
+    /// `takes_bytes_max` in linux_worker.zig.
     memory: u64 = 256 << 20,
     /// Living processes of the run.
     processes: u64 = default_processes,
