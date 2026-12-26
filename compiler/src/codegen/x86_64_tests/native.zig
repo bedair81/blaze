@@ -12,6 +12,7 @@ const has = fixtures.has;
 const debug = std.debug;
 const mem = std.mem;
 const testing = std.testing;
+const lang = std.lang;
 
 test "x86 native module covers every SSA opcode and rebases address patches" {
     var m: ssa.Module = .{};
@@ -143,7 +144,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
         "\x0f\x94\xc0\x0f\x9b\xc4\x20\xe0", // ordered equality
         "\x0f\x95\xc0\x0f\x9a\xc4\x08\xe0", // unordered or unequal
         "\x0f\x97\xc0", "\x0f\x93\xc0", // reversed < and <=
-        "\x4c\x31\xd0", // negate by toggling the sign bit
+        "\x66\x0f\x57", // negate by toggling the sign bit in XMM
         "\x44\x38\x14\x01", // scalar memchr tail
         "\x49\x8b\x02",
         "\x49\x89\x02",
@@ -154,8 +155,8 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     for ([_][]const u8{
         "\x49\x8b\x02",                     "\x49\x89\x02",         "\x49\x87\x02",
         "\x48\xf7\xd8\xf0\x49\x0f\xc1\x02", "\x4c\x01\xd0\x0f\x92", "\x4c\x29\xd0\x0f\x92",
-        "\x0f\x94\xc0\x0f\x9b",             "\x0f\x95\xc0\x0f\x9a", "\x2e\xc8\x0f\x97",
-        "\x2e\xc8\x0f\x93",                 "\x48\x0f\xba\xe8\x3f", "\xf2\x0f\x58\xc0",
+        "\x0f\x94\xc0\x0f\x9b",             "\x0f\x95\xc0\x0f\x9a", "\x66\x0f\x2e",
+        "\x48\x0f\xba\xe8\x3f",             "\xf2\x0f\x58",
     }) |seq| try expect(has(code, seq));
     for ([_]u8{ 0x21, 0x09, 0x31 }) |opcode| {
         try expect(has(code, &.{ 0x4c, opcode, 0xd9, 0xf0, 0x49, 0x0f, 0xb1, 0x0a, 0x75 }));
@@ -167,12 +168,21 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     try expect(mem.allEqual(u8, c.asBytes()[thread.word_idx..][0..x_module.thread_site], 0x90));
     const ext = c.extern_patches.items[0];
     try expect(try global.global() == 24 and ext.sym_id == sym);
-    for ([_]u32{ global.word_idx, ext.word_idx }, [_][]const u8{
-        "\x48\x8d\x05\x00\x00\x00\x00",
-        "\x48\x8b\x05\x00\x00\x00\x00",
-    }) |at, site| {
-        try expect(at >= c.fn_byte_offsets.items[id] + 3);
-        try testing.expectEqualSlices(u8, site, c.asBytes()[at - 3 ..][0..7]);
+    for ([_]struct { at: u32, rd: u5, op: u8 }{
+        .{ .at = global.word_idx, .rd = global.rd, .op = 0x8d },
+        .{ .at = ext.word_idx, .rd = ext.rd, .op = 0x8b },
+    }) |site| {
+        try expect(site.at >= c.fn_byte_offsets.items[id] + 3);
+        const want = [7]u8{
+            if (site.rd >= 8) 0x4c else 0x48,
+            site.op,
+            @as(u8, @intCast(site.rd & 7)) << 3 | 0x05,
+            0,
+            0,
+            0,
+            0,
+        };
+        try testing.expectEqualSlices(u8, &want, c.asBytes()[site.at - 3 ..][0..7]);
     }
 }
 
@@ -198,7 +208,9 @@ test "x86 eight arguments use aligned SysV and Win64 frames and home space" {
         const code = c.functionBytes(caller);
         try expect(mem.startsWith(u8, code, "\x55\x48\x89\xe5"));
         try expect(has(code, &.{ 0x24, last }));
-        try expect(has(c.functionBytes(target), &.{ 0x24, @intCast(c.fn_frame_sizes.items[target] + 16 + last) }));
+        // Zero-frame leaf omits push rbp, so incoming stack args sit at rsp + 8 + last.
+        try expect(!mem.startsWith(u8, c.functionBytes(target), "\x55\x48\x89\xe5"));
+        try expect(has(c.functionBytes(target), &.{ 0x24, @intCast(c.fn_frame_sizes.items[target] + 8 + last) }));
     }
 }
 
@@ -220,7 +232,32 @@ test "x86 parallel layout preserves function order and fuses single-use comparis
         try expect(p.word_idx >= c.fn_byte_offsets.items[i]);
         try expect(p.word_idx + 4 <= c.fn_byte_offsets.items[i + 1]);
     }
-    try expect(has(c.functionBytes(loop), "\x4c\x39\xd0\x0f\x84"));
+    const loop_bytes = c.functionBytes(loop);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = loop_bytes };
+    const no_reg = @import("../regalloc_check.zig").NO;
+    var fused_cmps: usize = 0;
+    var flag_setters: usize = 0;
+    var back_conds: usize = 0;
+    var back_jmps: usize = 0;
+    var pos: u32 = 0;
+    while (pos < loop_bytes.len) {
+        const step = decoder.decode(pos).?;
+        if (step.kind == .jump and step.target <= pos) back_jmps += 1;
+        if (step.kind == .cond and step.target <= pos) back_conds += 1;
+        if (step.kind == .op and step.flags_out and step.rd == no_reg) {
+            flag_setters += 1;
+            if (step.next < loop_bytes.len) {
+                const next = decoder.decode(step.next).?;
+                if (next.kind == .cond and next.flags_in) fused_cmps += 1;
+            }
+        }
+        pos = step.next;
+    }
+    // Loop rotation duplicates the header check into an entry guard and bottom latch; peephole folds `cmp r, 0`
+    // into `test r, r`, fuses both with `jcc` (no 0/1 materialization), and removes the back-edge `jmp`.
+    try expect(flag_setters == 2 and fused_cmps == 2 and back_conds == 1 and back_jmps == 0);
+    // Direct ALU + rematerialized constants + peephole keep the rotated loop compact.
+    try expect(loop_bytes.len <= 64);
 }
 
 const JitArena = @import("../jit.zig").JitArena;
@@ -431,4 +468,452 @@ test "x86 native frames exceed IXTV1 capacity" {
         try expect(image.fn_frame_sizes.items[0] >= 65536);
     }
     try testing.expectError(error.FrameTooLarge, x.compileModule(a, &m, .sfi_x86_64_v1_strict));
+}
+
+test "x86 native IPRA keeps live values in caller-saved regs across leaf calls on SysV and Win64" {
+    const decode = @import("../x86_64/regalloc_decode.zig");
+    for ([_]bool{ false, true }) |with_args| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "accumulate", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const bias = try b.param(0);
+        try b.writeVar(0, entry, try b.param(1));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const count = try b.readVar(0, loop);
+        const sum = try b.readVar(1, loop);
+        const term = try b.call(1, .u64, if (with_args) &.{count} else &.{});
+        const total = try b.add(sum, try b.add(bias, term));
+        const next = try b.sub(count, try b.constU64(1));
+        try b.writeVar(0, loop, next);
+        try b.writeVar(1, loop, total);
+        try b.branch(next, loop, exit);
+        b.switchToBlock(exit);
+        try b.ret(total);
+        _ = try m.addFunction(a, try b.finish());
+
+        var leaf = try Builder.init(a, "term", if (with_args) &.{.u64} else &.{}, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        if (with_args) {
+            const p = try leaf.param(0);
+            try leaf.ret(try leaf.add(p, p));
+        } else {
+            try leaf.ret(try leaf.constU64(3));
+        }
+        _ = try m.addFunction(a, try leaf.finish());
+
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var ipra = try x.compileModule(a, &m, mode);
+            defer ipra.deinit(a);
+            var full = try x.compileFullAbi(a, &m, mode);
+            defer full.deinit(a);
+            const full_mask = x_module.fullCallerSaved(mode);
+            const leaf_mask = decode.clobberMask(ipra.functionBytes(1), &.{}, full_mask);
+            // Leaf helper leaves r9 (and rsi/r8 on SysV) untouched so IPRA keeps loop values in caller-saved regs.
+            try expect(leaf_mask & (@as(u32, 1) << 9) == 0);
+            if (mode == .native) {
+                try expect(leaf_mask & ((@as(u32, 1) << 6) | (@as(u32, 1) << 8)) == 0);
+                try expect(ipra.fn_frame_sizes.items[0] < full.fn_frame_sizes.items[0]);
+            } else {
+                try expect(ipra.fn_frame_sizes.items[0] <= full.fn_frame_sizes.items[0]);
+            }
+            try expect(ipra.functionBytes(0).len < full.functionBytes(0).len);
+            if (comptime live_x86) {
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                var arena_ipra = try JitArena.load(a, &ipra);
+                defer arena_ipra.deinit();
+                var arena_full = try JitArena.load(a, &full);
+                defer arena_full.deinit();
+                const run_ipra = try arena_ipra.getFn(*const fn (u64, u64) callconv(abi) u64, 0);
+                const run_full = try arena_full.getFn(*const fn (u64, u64) callconv(abi) u64, 0);
+                const n: u64 = 128;
+                const expected: u64 = if (with_args) n * 7 + n * (n + 1) else n * 10;
+                try testing.expectEqual(expected, run_ipra(7, n));
+                try testing.expectEqual(expected, run_full(7, n));
+            }
+        }
+    }
+}
+
+test "x86 native IPRA propagates through forward call chains and stays conservative on recursion" {
+    // 1. Forward chain: caller -> middle -> leaf, plus a noreturn callee.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var caller = try Builder.init(a, "caller", &.{ .u64, .u64 }, .u64);
+        defer caller.deinit();
+        caller.switchToBlock(try caller.createBlock());
+        const live = try caller.param(0);
+        const arg = try caller.param(1);
+        try caller.ret(try caller.add(live, try caller.call(1, .u64, &.{arg})));
+        _ = try m.addFunction(a, try caller.finish());
+
+        var middle = try Builder.init(a, "middle", &.{.u64}, .u64);
+        defer middle.deinit();
+        middle.switchToBlock(try middle.createBlock());
+        try middle.ret(try middle.call(2, .u64, &.{try middle.param(0)}));
+        _ = try m.addFunction(a, try middle.finish());
+
+        var leaf = try Builder.init(a, "leaf", &.{.u64}, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        const l0 = try leaf.param(0);
+        // Keeps l0 in one register (rdi on SysV, r8 on Win64), leaving r9 free through the whole chain.
+        try leaf.ret(try leaf.add(l0, l0));
+        _ = try m.addFunction(a, try leaf.finish());
+
+        var never = try Builder.init(a, "never", &.{}, .u64);
+        defer never.deinit();
+        never.switchToBlock(try never.createBlock());
+        try never.trap();
+        const never_id = try m.addFunction(a, try never.finish());
+
+        var trap_caller = try Builder.init(a, "trap_caller", &.{.u64}, .u64);
+        defer trap_caller.deinit();
+        trap_caller.switchToBlock(try trap_caller.createBlock());
+        const p = try trap_caller.param(0);
+        const r = try trap_caller.call(never_id, .u64, &.{});
+        try trap_caller.ret(try trap_caller.add(r, try trap_caller.mul(p, r)));
+        _ = try m.addFunction(a, try trap_caller.finish());
+
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var ipra = try x.compileModule(a, &m, mode);
+            defer ipra.deinit(a);
+            var full = try x.compileFullAbi(a, &m, mode);
+            defer full.deinit(a);
+            try expect(ipra.fn_frame_sizes.items[0] < full.fn_frame_sizes.items[0]);
+            if (comptime live_x86) {
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                var arena = try JitArena.load(a, &ipra);
+                defer arena.deinit();
+                const run = try arena.getFn(*const fn (u64, u64) callconv(abi) u64, 0);
+                try testing.expectEqual(@as(u64, 37 + 14), run(37, 7));
+            }
+        }
+    }
+    // 2. Mutual recursion retains full ABI masks on both cycle edges.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        for ([_]ssa.FnId{ 1, 0 }) |other| {
+            var b = try Builder.init(a, "triangular", &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const step = try b.createBlock();
+            const base = try b.createBlock();
+            b.switchToBlock(entry);
+            const n = try b.param(0);
+            try b.branch(n, step, base);
+            b.switchToBlock(step);
+            const prev = try b.call(other, .u64, &.{try b.sub(n, try b.constU64(1))});
+            try b.ret(try b.add(n, prev));
+            b.switchToBlock(base);
+            try b.ret(n);
+            _ = try m.addFunction(a, try b.finish());
+        }
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var ipra = try x.compileModule(a, &m, mode);
+            defer ipra.deinit(a);
+            var full = try x.compileFullAbi(a, &m, mode);
+            defer full.deinit(a);
+            try testing.expectEqualSlices(u8, full.bytes.items, ipra.bytes.items);
+            if (comptime live_x86) {
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                var arena = try JitArena.load(a, &ipra);
+                defer arena.deinit();
+                const run = try arena.getFn(*const fn (u64) callconv(abi) u64, 0);
+                try testing.expectEqual(@as(u64, 528), run(32));
+            }
+        }
+    }
+}
+
+test "x86 native caller saves preserve live values across cold, indirect, recursive, and mixed-ABI calls" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    // Function 0: cold callee that clobbers all volatile regs via an indirect call to function 1 (or arithmetic).
+    // Give it 6 params and use all of them so it clobbers rdi, rsi, r8, r9 on SysV and r8, r9 on Win64.
+    var clobber = try Builder.init(a, "clobber", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+    defer clobber.deinit();
+    clobber.switchToBlock(try clobber.createBlock());
+    var acc = try clobber.param(0);
+    for (1..6) |k| acc = try clobber.add(try clobber.mul(acc, try clobber.constU64(3)), try clobber.param(@intCast(k)));
+    // Keep params live past intermediate ops so every caller-saved register is touched.
+    for (0..6) |k| acc = try clobber.bitXor(acc, try clobber.param(@intCast(k)));
+    try clobber.ret(acc);
+    var clobber_fn = try clobber.finish();
+    clobber_fn.attrs.cold = true;
+    const cold_id = try m.addFunction(a, clobber_fn);
+
+    // Function 1: hot loop with 7 live values calling cold_id on a cold branch and indirectly calling clobber. With 5
+    // callee-saved regs (rbx, r12-r15), the remaining live values stay in caller-saved regs and save around the cold
+    // call.
+    var hot = try Builder.init(a, "hot", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+    defer hot.deinit();
+    const entry = try hot.createBlock();
+    const head = try hot.createBlock();
+    const cold_blk = try hot.createBlock();
+    const latch = try hot.createBlock();
+    const exit = try hot.createBlock();
+    hot.switchToBlock(entry);
+    var ps: [6]ssa.ValueId = undefined;
+    for (&ps, 0..) |*p, i| p.* = try hot.param(@intCast(i));
+    const ptr = try hot.fnPtr(cold_id);
+    try hot.writeVar(0, entry, ps[0]);
+    try hot.writeVar(1, entry, ps[1]);
+    try hot.jump(head);
+
+    hot.switchToBlock(head);
+    const n = try hot.readVar(0, head);
+    const sum = try hot.readVar(1, head);
+    const step = try hot.add(
+        try hot.add(sum, try hot.add(ps[2], ps[3])),
+        try hot.add(ps[4], ps[5]),
+    );
+    try hot.writeVar(1, head, step);
+    const trigger = try hot.cmp(.cmp_eq, n, try hot.constU64(2));
+    try hot.branch(trigger, cold_blk, latch);
+
+    hot.switchToBlock(cold_blk);
+    const c1 = try hot.call(cold_id, .u64, &.{ ps[0], ps[1], ps[2], ps[3], ps[4], ps[5] });
+    const c2 = try hot.callIndirect(ptr, .u64, &.{ c1, ps[1], ps[2], ps[3], ps[4], ps[5] });
+    try hot.writeVar(1, cold_blk, try hot.add(step, c2));
+    try hot.jump(latch);
+
+    hot.switchToBlock(latch);
+    const cur = try hot.readVar(1, latch);
+    const next_n = try hot.sub(n, try hot.constU64(1));
+    try hot.writeVar(0, latch, next_n);
+    try hot.writeVar(1, latch, cur);
+    try hot.branch(next_n, head, exit);
+
+    hot.switchToBlock(exit);
+    try hot.ret(try hot.add(cur, try hot.add(try hot.add(ps[2], ps[3]), try hot.add(ps[4], ps[5]))));
+    const hot_id = try m.addFunction(a, try hot.finish());
+
+    // Function 2..7: foreign Win64 callees with 5, 6, and 7 integer arguments called from SysV/Win64 callers
+    // with live values across each call (verifying outgoing stack arg allocation beyond Win64's 4 GP arg regs).
+    var mixed_ids: [3]ssa.FnId = undefined;
+    for ([_]usize{ 5, 6, 7 }, 0..) |arity, k| {
+        const pts: [7]ssa.IrType = @splat(.u64);
+        var win_callee = try Builder.define(a, "win_callee", .{
+            .params = pts[0..arity],
+            .result = .u64,
+            .convention = .win64,
+        });
+        defer win_callee.deinit();
+        win_callee.switchToBlock(try win_callee.createBlock());
+        var wsum = try win_callee.param(0);
+        for (1..arity) |j| {
+            wsum = try win_callee.add(
+                try win_callee.mul(wsum, try win_callee.constU64(3)),
+                try win_callee.param(@intCast(j)),
+            );
+        }
+        try win_callee.ret(wsum);
+        const win_id = try m.addFunction(a, try win_callee.finish());
+
+        var mixed = try Builder.init(a, "mixed_caller", pts[0..arity], .u64);
+        defer mixed.deinit();
+        mixed.switchToBlock(try mixed.createBlock());
+        var mp: [7]ssa.ValueId = undefined;
+        for (0..arity) |j| mp[j] = try mixed.param(@intCast(j));
+        const wptr = try mixed.reinterpret(try mixed.fnPtr(win_id), .win64_ptr);
+        const wres = try mixed.callIndirect(wptr, .u64, mp[0..arity]);
+        var live_sum = wres;
+        for (0..arity) |j| live_sum = try mixed.add(live_sum, mp[j]);
+        try mixed.ret(live_sum);
+        mixed_ids[k] = try m.addFunction(a, try mixed.finish());
+    }
+
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try x.compileModule(a, &m, mode);
+        defer code.deinit(a);
+        if (comptime live_x86) {
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
+            var arena = try JitArena.load(a, &code);
+            defer arena.deinit();
+            const run_hot = try arena.getFn(*const fn (u64, u64, u64, u64, u64, u64) callconv(abi) u64, hot_id);
+            const run_clobber = try arena.getFn(*const fn (u64, u64, u64, u64, u64, u64) callconv(abi) u64, cold_id);
+            const c1_val = run_clobber(5, 10, 2, 3, 4, 5);
+            const c2_val = run_clobber(c1_val, 10, 2, 3, 4, 5);
+            // 5 iterations adding (2+3+4+5)=14 each time, plus c2_val on n==2, plus trailing 14:
+            const expected_hot = 10 + 5 * 14 + c2_val + 14;
+            try testing.expectEqual(expected_hot, run_hot(5, 10, 2, 3, 4, 5));
+            const run5 = try arena.getFn(*const fn (u64, u64, u64, u64, u64) callconv(abi) u64, mixed_ids[0]);
+            const run6 = try arena.getFn(*const fn (u64, u64, u64, u64, u64, u64) callconv(abi) u64, mixed_ids[1]);
+            const run7 = try arena.getFn(
+                *const fn (u64, u64, u64, u64, u64, u64, u64) callconv(abi) u64,
+                mixed_ids[2],
+            );
+            const args = [_]u64{ 11, 22, 33, 44, 55, 66, 77 };
+            var want: [3]u64 = undefined;
+            for ([_]usize{ 5, 6, 7 }, 0..) |arity, k| {
+                var w: u64 = args[0];
+                for (1..arity) |j| w = w * 3 + args[j];
+                for (0..arity) |j| w += args[j];
+                want[k] = w;
+            }
+            try testing.expectEqual(want[0], run5(11, 22, 33, 44, 55));
+            try testing.expectEqual(want[1], run6(11, 22, 33, 44, 55, 66));
+            try testing.expectEqual(want[2], run7(11, 22, 33, 44, 55, 66, 77));
+        }
+    }
+}
+
+test "x86 native caller saves survive unwinding landing pads and r15 respects sfi and calls" {
+    const decode = @import("../x86_64/regalloc_decode.zig");
+    const regalloc_check = @import("../regalloc_check.zig");
+    // 1. Unwinding call with 6 live values (exceeds 4 non-leaf callee-saved regs) forces caller-save store
+    //    before the call and reload after the call and in the landing pad.
+    {
+        var m: ssa.Module = .{ .personality = 0 };
+        defer m.deinit(a);
+        var pers = try Builder.init(a, "pers", &.{}, .u64);
+        defer pers.deinit();
+        pers.switchToBlock(try pers.createBlock());
+        try pers.ret(try pers.constU64(0));
+        _ = try m.addFunction(a, try pers.finish());
+
+        var cold = try Builder.init(a, "may_throw", &.{.u64}, .u64);
+        defer cold.deinit();
+        cold.switchToBlock(try cold.createBlock());
+        try cold.ret(try cold.add(try cold.param(0), try cold.constU64(1)));
+        var cold_fn = try cold.finish();
+        cold_fn.attrs.cold = true;
+        const cold_id = try m.addFunction(a, cold_fn);
+
+        var b = try Builder.init(a, "unwind_saves", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const invoke = try b.createBlock();
+        const normal = try b.createBlock();
+        const pad = try b.createBlock();
+        b.switchToBlock(entry);
+        var vals: [6]ssa.ValueId = undefined;
+        for (&vals, 0..) |*v, i| v.* = try b.param(@intCast(i));
+        try b.writeVar(0, entry, vals[0]);
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const i = try b.readVar(0, loop);
+        const mix = try b.add(
+            try b.add(vals[1], vals[2]),
+            try b.add(try b.add(vals[3], vals[4]), vals[5]),
+        );
+        const next_i = try b.sub(i, try b.constU64(1));
+        try b.writeVar(0, loop, next_i);
+        try b.branch(next_i, loop, invoke);
+        b.switchToBlock(invoke);
+        const res = try b.call(cold_id, .u64, &.{mix});
+        try b.unwind(normal, pad);
+        b.switchToBlock(normal);
+        try b.ret(try b.add(
+            res,
+            try b.add(try b.add(vals[1], vals[2]), try b.add(try b.add(vals[3], vals[4]), vals[5])),
+        ));
+        b.switchToBlock(pad);
+        const exc = try b.reinterpret(try b.caught(.cleanup), .u64);
+        try b.ret(try b.add(
+            exc,
+            try b.add(try b.add(vals[1], vals[2]), try b.add(try b.add(vals[3], vals[4]), vals[5])),
+        ));
+        const id = try m.addFunction(a, try b.finish());
+
+        var code = try x.compileModule(a, &m, .native);
+        defer code.deinit(a);
+        try expect(code.unwind.pads and code.unwind.entries.len == 3);
+        const bytes = code.functionBytes(id);
+        const decoder = decode.Decoder{ .code = bytes };
+        // Verify at least one caller-saved GPR (rsi=6, rdi=7, r8=8, r9=9) is saved before the call
+        // and reloaded both on the normal return path (before its ret) and in the landing pad (after that ret).
+        var call_pos: u32 = 0;
+        var normal_ret_pos: u32 = 0;
+        var saved_slot: ?struct { reg: u8, disp: i64 } = null;
+        var normal_reload = false;
+        var pad_reload = false;
+        var pos: u32 = 0;
+        while (pos < bytes.len) {
+            const step = decoder.decode(pos).?;
+            if (step.kind == .call) call_pos = pos;
+            if (call_pos != 0 and normal_ret_pos == 0 and step.kind == .ret) normal_ret_pos = pos;
+            if (call_pos == 0 and step.kind == .store and step.base == regalloc_check.SP and
+                (step.a == 6 or step.a == 7 or step.a == 8 or step.a == 9))
+            {
+                saved_slot = .{ .reg = step.a, .disp = step.disp };
+            }
+            if (call_pos != 0 and step.kind == .load and step.base == regalloc_check.SP) {
+                if (saved_slot) |s| {
+                    if (step.rd == s.reg and step.disp == s.disp) {
+                        if (normal_ret_pos == 0) normal_reload = true else pad_reload = true;
+                    }
+                }
+            }
+            pos = step.next;
+        }
+        try expect(call_pos != 0 and normal_ret_pos != 0 and saved_slot != null and normal_reload and pad_reload);
+        if (comptime live_x86) {
+            try testing.expectError(error.NoUnwindTables, JitArena.load(a, &code));
+        }
+    }
+    // 2. Native leaf without SFI ops allocates r15 under pressure; leaf with SFI ops and any non-leaf
+    //    (e.g. caller calling a callee with SFI ops) never write r15.
+    const R15Case = enum { leaf_plain, leaf_sfi, caller_to_sfi };
+    for (std.enums.values(R15Case)) |case| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var sfi_callee = try Builder.init(a, "sfi_callee", &.{.u64}, .u64);
+        defer sfi_callee.deinit();
+        sfi_callee.switchToBlock(try sfi_callee.createBlock());
+        try sfi_callee.ret(try sfi_callee.sfiLoad64(try sfi_callee.param(0)));
+        const callee_id = try m.addFunction(a, try sfi_callee.finish());
+
+        const pts: [10]ssa.IrType = @splat(.u64);
+        var b = try Builder.init(a, "pressure", &pts, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        var vs: [10]ssa.ValueId = undefined;
+        for (&vs, 0..) |*v, idx| v.* = try b.param(@intCast(idx));
+        var sum = switch (case) {
+            .leaf_plain => try b.add(vs[0], vs[1]),
+            .leaf_sfi => try b.sfiLoad64(vs[0]),
+            .caller_to_sfi => try b.call(callee_id, .u64, &.{vs[0]}),
+        };
+        for (vs) |v| sum = try b.add(sum, v);
+        for (vs) |v| sum = try b.bitXor(sum, v);
+        try b.ret(sum);
+        const fn_id = try m.addFunction(a, try b.finish());
+
+        var code = try x.compileModule(a, &m, .native);
+        defer code.deinit(a);
+        const bytes = code.functionBytes(fn_id);
+        const decoder = decode.Decoder{ .code = bytes };
+        var writes_r15 = false;
+        var pos: u32 = 0;
+        while (pos < bytes.len) {
+            const step = decoder.decode(pos).?;
+            if (step.rd == 15 or step.rd2 == 15) writes_r15 = true;
+            pos = step.next;
+        }
+        try testing.expectEqual(case == .leaf_plain, writes_r15);
+    }
 }

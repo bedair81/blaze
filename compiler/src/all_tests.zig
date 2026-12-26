@@ -215,7 +215,6 @@ comptime {
     _ = @import("rust/host/images.zig");
     _ = @import("rust/host/known.zig");
     _ = @import("rust/host/libraries.zig");
-    _ = @import("rust/host/limits.zig");
     _ = @import("rust/host/linux_acts.zig");
     _ = @import("rust/host/linux_answers.zig");
     _ = @import("rust/host/linux_tree.zig");
@@ -292,6 +291,7 @@ comptime {
     _ = @import("rust/package/cfg.zig");
     _ = @import("rust/package/corpus.zig");
     _ = @import("rust/package/discover.zig");
+    _ = @import("rust/package/environment.zig");
     _ = @import("rust/package/features.zig");
     _ = @import("rust/package/fetch.zig");
     _ = @import("rust/package/from_cargo.zig");

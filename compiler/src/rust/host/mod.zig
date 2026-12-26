@@ -10,8 +10,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
-pub const Limits = @import("limits.zig").Limits;
-const Status = @import("limits.zig").Status;
 const S = []const u8;
 const A = std.mem.Allocator;
 const cache = @import("cache.zig");
@@ -20,6 +18,7 @@ const fmt = std.fmt;
 const fs = std.fs;
 const mem = std.mem;
 const process = std.process;
+const ArrayList = std.ArrayList;
 
 pub const Output = struct {
     digest: [32]u8,
@@ -34,13 +33,13 @@ pub const Output = struct {
     asked: []const probes.Asked = &.{},
 
     pub fn metadata(self: Output, a: A) ![]const Env {
-        var result: std.ArrayList(Env) = .empty;
+        var result: ArrayList(Env) = .empty;
         for (self.ordered) |item| if (item == .metadata) try result.append(a, item.metadata);
         return result.items;
     }
 
     pub fn apply(self: Output, a: A, unit: Unit) !Unit {
-        var cfgs: std.ArrayList(S) = .empty;
+        var cfgs: ArrayList(S) = .empty;
         try cfgs.appendSlice(a, unit.cfgs);
         var env: std.StringArrayHashMapUnmanaged(S) = .empty;
         for (unit.env) |v| try env.put(a, v.name, v.value);
@@ -73,6 +72,73 @@ pub const Program = union(enum) {
     }
 };
 
+/// What one run may use. No answer depends on them, and none of a run that met one is stored: so they are in no key.
+pub const Limits = struct {
+    /// Seconds of the processor, of a program and of each that it starts.
+    cpu: u64,
+    /// Bytes of one written file.
+    file: u64 = 64 << 20,
+    /// Seconds in which neither the program nor a tool worked, and seconds of the clock in all. They only end a run
+    /// that waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
+    wall: u64,
+    all: u64,
+    /// Resident bytes. The worker waits until the machine has as many, or 1.5 GB if that is less.
+    memory: u64 = 256 << 20,
+    /// Living processes of the run.
+    processes: u64 = default_processes,
+
+    /// Default and maximum process limits accepted by the workers.
+    pub const default_processes: u64 = 16;
+    pub const max_processes: u64 = 1024;
+
+    pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900 };
+    /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
+    /// from C++ waits for its tools for half an hour.
+    pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
+    /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
+    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600 };
+    /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
+    pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
+    /// Has room for one large source file, and for Zig's parallel C/C++ runtime compiles on many-core machines.
+    pub const tool: Limits = .{
+        .cpu = 600,
+        .file = 1 << 30,
+        .wall = 600,
+        .all = 600,
+        .memory = 4 << 30,
+        .processes = 256,
+    };
+
+    /// The worker's first argument.
+    pub fn text(l: Limits, a: A) !S {
+        std.debug.assert(l.processes > 0);
+        std.debug.assert(l.processes <= max_processes);
+        return fmt.allocPrint(a, "{d},{d},{d},{d},{d},{d}", .{
+            l.cpu,                     l.file,   l.wall * std.time.ns_per_s,
+            l.all * std.time.ns_per_s, l.memory, l.processes,
+        });
+    }
+
+    /// The limit that ended a run, with its size. Null when none did.
+    pub fn met(l: Limits, a: A, term: process.Child.Term) !?S {
+        return switch (term) {
+            .exited => |code| switch (code) {
+                73 => try fmt.allocPrint(a, "the limit of {d} s without work, or {d} s of the clock", .{
+                    l.wall,
+                    l.all,
+                }),
+                74 => try fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
+                75 => "this machine had no room for more processes or memory",
+                76 => try fmt.allocPrint(a, "the limit of {d} processes", .{l.processes}),
+                78 => try fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
+                79 => try fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
+                else => null,
+            },
+            else => null,
+        };
+    }
+};
+
 pub const Runner = struct {
     io: Io,
     worker: S,
@@ -80,6 +146,8 @@ pub const Runner = struct {
     limits: ?Limits = null,
     diagnostic: S = "",
     reads: []const S = &.{},
+    /// Immutable dependency directories whose programs a script with tools may start.
+    exec_reads: []const S = &.{},
     program: ?Program = null,
     /// Answers `rustc`. Without it that is refused by name.
     probes: ?probes.Records = null,
@@ -133,6 +201,81 @@ pub const Runner = struct {
         return self.spawn(a, image, source, out, env, .none);
     }
 
+    fn validateGrant(self: *Runner, a: A, path: S, out: S) !void {
+        self.diagnostic = path;
+        if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
+            return error.InvalidDependencyGrant;
+        }
+        if (!mem.eql(u8, path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) {
+            return error.NonCanonicalHostPath;
+        }
+        if (mem.eql(u8, path, out) or
+            (mem.startsWith(u8, path, out) and path[out.len] == '/') or
+            (mem.startsWith(u8, out, path) and out[path.len] == '/'))
+        {
+            return error.OverlappingHostPaths;
+        }
+    }
+
+    fn containsPath(paths: []const S, path: S) bool {
+        for (paths) |old| if (mem.eql(u8, old, path)) return true;
+        return false;
+    }
+
+    /// Returns `reads` unchanged when every entry of `exec_reads` is already present, else `reads` plus any unique
+    /// `exec_reads` entries not already in `reads`.
+    pub fn mergeReads(a: A, reads: []const S, exec_reads: []const S) ![]const S {
+        if (exec_reads.len == 0) return reads;
+        var extra: usize = 0;
+        for (exec_reads) |path| {
+            if (!containsPath(reads, path)) {
+                extra += 1;
+            }
+        }
+        if (extra == 0) return reads;
+        var all: ArrayList(S) = .empty;
+        try all.ensureTotalCapacity(a, reads.len + extra);
+        all.appendSliceAssumeCapacity(reads);
+        for (exec_reads) |path| {
+            if (!containsPath(all.items, path)) all.appendAssumeCapacity(path);
+        }
+        return all.items;
+    }
+
+    fn appendGrants(
+        self: *Runner,
+        a: A,
+        args: *ArrayList(S),
+        out: S,
+        allow_exec: bool,
+    ) !void {
+        var emitted_exec: ArrayList(S) = .empty;
+        if (allow_exec) {
+            for (self.exec_reads) |path| {
+                if (containsPath(emitted_exec.items, path)) continue;
+                try self.validateGrant(a, path, out);
+                try emitted_exec.append(a, path);
+                try args.appendSlice(a, &.{ "+exec-read", path });
+            }
+        }
+        var emitted_read: ArrayList(S) = .empty;
+        for (self.reads) |path| {
+            if (containsPath(emitted_exec.items, path) or containsPath(emitted_read.items, path)) continue;
+            try self.validateGrant(a, path, out);
+            try emitted_read.append(a, path);
+            try args.append(a, path);
+        }
+        // Without tools, executable dependency grants stay strictly read-only.
+        if (!allow_exec) {
+            for (self.exec_reads) |path| {
+                if (containsPath(emitted_read.items, path)) continue;
+                try self.validateGrant(a, path, out);
+                try emitted_read.append(a, path);
+                try args.append(a, path);
+            }
+        }
+    }
+
     fn spawn(
         self: *Runner,
         a: A,
@@ -148,7 +291,7 @@ pub const Runner = struct {
         self.diagnostic = "";
         self.asked = &.{};
         self.missing = &.{};
-        var args: std.ArrayList(S) = .empty;
+        var args: ArrayList(S) = .empty;
         const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
@@ -180,36 +323,21 @@ pub const Runner = struct {
                         .tools = tools,
                         .source = source,
                         .out = out,
-                        .reads = self.reads,
+                        .reads = try mergeReads(a, self.reads, self.exec_reads),
                         .env = env,
                         .probes = self.probes,
                     });
                 },
             }
         }
-        if (broker) |b| try args.appendSlice(a, &.{ "+tools", b.o.tools.shims, b.dir });
         for ([_]S{ source, image, self.worker }) |path| {
             if (mem.eql(u8, path, out) or (mem.startsWith(u8, path, out) and fs.path.isSep(path[out.len]))) {
                 return error.OverlappingHostPaths;
             }
         }
         if (mem.startsWith(u8, out, source) and fs.path.isSep(out[source.len])) return error.OverlappingHostPaths;
-        for (self.reads) |path| {
-            self.diagnostic = path;
-            if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
-                return error.InvalidDependencyGrant;
-            }
-            if (!mem.eql(u8, path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) {
-                return error.NonCanonicalHostPath;
-            }
-            if (mem.eql(u8, path, out) or
-                (mem.startsWith(u8, path, out) and path[out.len] == '/') or
-                (mem.startsWith(u8, out, path) and out[path.len] == '/'))
-            {
-                return error.OverlappingHostPaths;
-            }
-            try args.append(a, path);
-        }
+        if (broker) |b| try args.appendSlice(a, &.{ "+tools", b.o.tools.shims, b.dir });
+        try self.appendGrants(a, &args, out, broker != null);
         for (env) |v| {
             if (v.name.len == 0 or
                 v.name[0] == '/' or
@@ -261,7 +389,7 @@ pub const Runner = struct {
             .exited => |code| try fmt.allocPrint(a, "it said nothing and ended with status {d}", .{code}),
             else => "",
         };
-        if (try limits.reason(a, result.term)) |reason| self.diagnostic = reason;
+        if (try limits.met(a, result.term)) |limit| self.diagnostic = limit;
         ended(result.term) catch |err| {
             if (err == error.HostGuestFailed) try self.lacks(a);
             return err;
@@ -271,36 +399,24 @@ pub const Runner = struct {
 
     /// What the worker's status says about the guest.
     pub fn ended(term: process.Child.Term) !void {
-        switch (Status.of(term)) {
-            .done => {},
-            // No guest was started.
-            .arguments => return error.HostWorkerOfAnotherBuild,
-            .confinement => return error.HostConfinementUnavailable,
-            .supervisor => return error.HostSupervisorFailed,
-            .clock, .processor => return error.HostTimeExceeded,
-            .memory => return error.HostMemoryExceeded,
-            // Other work on this machine left no room for the guest's probes. A later run can succeed.
-            .busy => return error.HostMachineBusy,
-            .processes => return error.HostProcessesExceeded,
-            .tool_killed => return error.HostToolKilled,
-            .file_size => return error.HostFileSizeExceeded,
-            else => return error.HostGuestFailed,
+        switch (term) {
+            .exited => |code| switch (code) {
+                0 => {},
+                67 => return error.HostConfinementUnavailable,
+                71 => return error.HostSupervisorFailed,
+                73, 78 => return error.HostTimeExceeded,
+                74 => return error.HostMemoryExceeded,
+                // Other work on this machine left no room for the guest's probes. A later run can succeed.
+                75 => return error.HostMachineBusy,
+                76 => return error.HostProcessesExceeded,
+                77 => return error.HostToolKilled,
+                79 => return error.HostFileSizeExceeded,
+                else => return error.HostGuestFailed,
+            },
+            else => return error.HostSupervisorFailed,
         }
     }
 };
-
-test "rust.host a worker that reads other arguments does not blame its guest" {
-    const t = std.testing;
-    const err = error.HostWorkerOfAnotherBuild;
-    const term: process.Child.Term = .{ .exited = @backingInt(Status.arguments) };
-    try t.expectError(err, Runner.ended(term));
-    try t.expectEqualStrings(
-        "the worker beside blaze reads other arguments: build both with `zig build install user`",
-        (try Limits.library.reason(t.allocator, term)).?,
-    );
-    // So the store does not keep it as the guest's answer.
-    try t.expectEqual(null, cache.Final.of(err));
-}
 
 test "rust.host confined program runs only itself and the shims" {
     const t = std.testing;
@@ -440,4 +556,59 @@ test "rust.host command authority belongs to the script runtime only" {
     runner.program = .{ .macro_library = "" };
     try t.expectEqual(Limits.macros, runner.program.?.defaults());
     try t.expectError(error.ExpectedScriptRuntime, runner.run(t.allocator, "", "", "", &.{}));
+}
+
+test "rust.host runner emits executable dependency grants only with tools and validates all paths" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "out", "dep", "docs" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    const out = try tmp.dir.realPathFileAlloc(t.io, "out", a);
+    const dep = try tmp.dir.realPathFileAlloc(t.io, "dep", a);
+    const docs = try tmp.dir.realPathFileAlloc(t.io, "docs", a);
+    var runner: Runner = .{
+        .io = t.io,
+        .worker = "",
+        .reads = &.{ docs, dep },
+        .exec_reads = &.{ dep, dep },
+    };
+    var with_tools: ArrayList(S) = .empty;
+    try runner.appendGrants(a, &with_tools, out, true);
+    try t.expectEqualDeep(@as([]const S, &.{ "+exec-read", dep, docs }), with_tools.items);
+
+    var without_tools: ArrayList(S) = .empty;
+    try runner.appendGrants(a, &without_tools, out, false);
+    try t.expectEqualDeep(@as([]const S, &.{ docs, dep }), without_tools.items);
+
+    runner.reads = &.{};
+    runner.exec_reads = &.{"relative"};
+    try t.expectError(error.InvalidDependencyGrant, runner.appendGrants(a, &with_tools, out, true));
+    runner.exec_reads = &.{out};
+    try t.expectError(error.OverlappingHostPaths, runner.appendGrants(a, &with_tools, out, true));
+}
+
+test "rust.host limits format and report their process cap" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expectEqualStrings(
+        "600,67108864,180000000000,3600000000000,268435456,16",
+        try Limits.builder.text(a),
+    );
+    try t.expectEqualStrings(
+        "600,1073741824,600000000000,600000000000,4294967296,256",
+        try Limits.tool.text(a),
+    );
+    try t.expectEqualStrings("the limit of 16 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
+    try t.expectEqualStrings("the limit of 256 processes", (try Limits.tool.met(a, .{ .exited = 76 })).?);
+    if (builtin.os.tag == .linux) {
+        const tree = @import("linux_tree.zig");
+        try t.expectEqual(@as(u64, tree.most), Limits.default_processes);
+        try t.expectEqual(@as(u64, tree.max), Limits.max_processes);
+    }
 }

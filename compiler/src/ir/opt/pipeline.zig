@@ -134,7 +134,7 @@ pub fn optimize(
     // SROA.
     if (told and passes.hasSlots() and try passes.slots()) try passes.scalar();
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
-    if (told) try passes.narrow(3);
+    if (told) try passes.narrow(3) else if (moved and try passes.loads()) try passes.scalar();
     // Only now do the call and all reads name the same pointer without borrow copies.
     if (to.last and runs(.temporary)) {
         if (to.module) |m| {
@@ -397,13 +397,20 @@ const Passes = struct {
     fn wide(p: *Passes) !void {
         if (!p.vectors) return;
         p.begin();
-        const any = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("loop_lanes", any);
-        if (!any) return;
-        // A pair made inside the loop can feed a scalar sum on the way out.
+        const laned = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("loop_lanes", laned);
+        // Native targets (`p.vectors`) unroll small remaining scalar loops 4x after vectorization.
         p.begin();
-        const joined = runs(.halves) and try @import("halves.zig").join(p.allocator, p.func, p.scratch.allocator());
-        try p.done("halves", joined);
+        const unrolled = runs(.loop_lanes) and
+            try @import("loop_unroll.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("loop_unroll", unrolled);
+        if (!laned and !unrolled) return;
+        if (laned) {
+            // A pair made inside the loop can feed a scalar sum on the way out.
+            p.begin();
+            const joined = runs(.halves) and try @import("halves.zig").join(p.allocator, p.func, p.scratch.allocator());
+            try p.done("halves", joined);
+        }
         // The new blocks have their constants inside.
         p.begin();
         const moved = runs(.hoisting) and

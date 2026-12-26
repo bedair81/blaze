@@ -6,7 +6,6 @@ const r = @import("run.zig");
 const slot = @import("slot.zig");
 const rustc = @import("rustc.zig");
 const foreign = @import("foreign.zig");
-const Limits = @import("host_limits").Limits;
 const Dev = r.Dev;
 const S = []const u8;
 const Io = std.Io;
@@ -30,6 +29,8 @@ const tools = [_]S{
     "clang", "clang++",    "gcc",                  "g++",
     "ar",    "ranlib",     "x86_64-linux-gnu-gcc",
 };
+/// Processor seconds, bytes of a file, idle and total wall time in ns, bytes of memory, processes.
+const limits = "5,67108864,5000000000,900000000000,268435456,16";
 
 pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (args.len != 0) return error.Usage;
@@ -69,7 +70,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     });
     try d.run(.{
         .argv = &.{
-            "/usr/bin/env",           "-i",          try f.at("worker"), try Limits.library.text(d.a),
+            "/usr/bin/env",           "-i",          try f.at("worker"), limits,
             try f.at("client.dylib"), try f.at(src), try f.at("macros"), try f.at("dependency"),
         },
         .log = try f.at("client.log"),
@@ -319,12 +320,11 @@ const Fixture = struct {
 fn startup(d: *Dev, f: Fixture) !void {
     var samples: [21]i96 = undefined;
     var env: process.Environ.Map = .init(d.a);
-    const told = try Limits.library.text(d.a);
     for (&samples) |*sample| {
         const start = Io.Clock.awake.now(d.io);
         var child = try process.spawn(d.io, .{
             .argv = &.{
-                try f.at("worker"), told,         try f.at("script.dylib"), try f.at(src),
+                try f.at("worker"), limits,       try f.at("script.dylib"), try f.at(src),
                 try f.at("out"),    "CASE=ready",
             },
             .environ_map = &env,
