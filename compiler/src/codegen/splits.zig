@@ -130,7 +130,6 @@ pub fn For(comptime Ra: type) type {
             stolen: []u64,
             span_buf: ArrayList(Span) = .empty,
             extra: ArrayList(Span) = .empty,
-            merged_buf: ArrayList(Span) = .empty,
             steps: u32 = 0,
 
             const Read = struct { block: u32, often: u32, next: u32 };
@@ -401,7 +400,7 @@ pub fn For(comptime Ra: type) type {
             }
 
             /// The moments of `w` on `side`, and those at which the ways out of it store.
-            /// Returns a slice backed by reusable scratch buffers; callers that persist it must dupe.
+            /// The next call overwrites them, so who keeps them makes a copy.
             fn spansOf(s: *Search, w: Id, life: *const Life, side: u16) ![]const Span {
                 assert(side != 0);
                 const f = s.f;
@@ -433,41 +432,8 @@ pub fn For(comptime Ra: type) type {
                         });
                     }
                 }
-                if (s.extra.items.len == 0) return s.span_buf.items;
-                mem.sort(Span, s.extra.items, {}, struct {
-                    fn before(_: void, x: Span, y: Span) bool {
-                        return x.chunk < y.chunk;
-                    }
-                }.before);
-                var merged: usize = 0;
-                for (s.extra.items) |sp| {
-                    if (merged > 0 and s.extra.items[merged - 1].chunk == sp.chunk) {
-                        s.extra.items[merged - 1].bits |= sp.bits;
-                    } else {
-                        s.extra.items[merged] = sp;
-                        merged += 1;
-                    }
-                }
-                const x = s.span_buf.items;
-                const y = s.extra.items[0..merged];
-                s.merged_buf.items.len = 0;
-                try s.merged_buf.ensureTotalCapacity(s.a, x.len + y.len);
-                var i: usize = 0;
-                var k: usize = 0;
-                while (i < x.len or k < y.len) {
-                    if (k == y.len or (i < x.len and x[i].chunk < y[k].chunk)) {
-                        s.merged_buf.appendAssumeCapacity(x[i]);
-                        i += 1;
-                    } else if (i == x.len or y[k].chunk < x[i].chunk) {
-                        s.merged_buf.appendAssumeCapacity(y[k]);
-                        k += 1;
-                    } else {
-                        s.merged_buf.appendAssumeCapacity(.{ .chunk = x[i].chunk, .bits = x[i].bits | y[k].bits });
-                        i += 1;
-                        k += 1;
-                    }
-                }
-                return s.merged_buf.items;
+                try alive_.join(s.a, &s.span_buf, alive_.sorted(s.extra.items));
+                return s.span_buf.items;
             }
 
             /// Different numbers of runs of the blocks that read or write, the highest first.
