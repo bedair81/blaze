@@ -18,6 +18,7 @@ const ArrayList = std.ArrayList;
 const ascii = std.ascii;
 const fmt = std.fmt;
 const heap = std.heap;
+const debug = std.debug;
 const release = @import("names/cfg.zig").release ++ "-nightly";
 const commit = "5f4effd579500175af844241eb179e756190f1e7";
 const date = "2026-11-13";
@@ -131,6 +132,7 @@ const Options = struct {
     linked: ArrayList(*const system_libraries.Library) = .empty,
     /// One that this target does not have.
     absent: ?S = null,
+    lints: @import("package/model.zig").Lints = .unsaid,
 };
 
 fn allowedOutput(base: S, path: S) bool {
@@ -228,6 +230,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             },
             .@"cap-lints" => {
                 if (!eql(value, "allow")) return error.UnsupportedProbeLintLevel;
+                opts.lints = .capped;
             },
             .cfg => {
                 if (value.len == 0 or ascii.isDigit(value[0]) or eql(value, "_")) return error.UnsupportedProbeCfg;
@@ -334,6 +337,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         .file = opts.input.?,
         .read = context.read,
         .edition = opts.edition,
+        .lints = opts.lints,
         .program = !opts.library,
         .libraries = context.libraries,
         .cfg = cfg,
@@ -799,7 +803,7 @@ test "rust.host a probe that writes machine code assembles it" {
             .read = Files.read,
             .libraries = session.crates.items,
         });
-        errdefer std.debug.print("{s} {s} {t} {s}\n", .{ case[0], case[1], answer, switch (answer) {
+        errdefer debug.print("{s} {s} {t} {s}\n", .{ case[0], case[1], answer, switch (answer) {
             inline else => |text| text,
         } });
         try t.expectEqual(case[3], std.meta.activeTag(answer));
@@ -1015,6 +1019,28 @@ test "rust.host 3361 status probes select declared files and cfg branches" {
     try t.expectError(error.UndeclaredProbeOutput, run(t.allocator, &.{"--out-dir=/out/../escaped"}, ctx));
 }
 
+test "rust.host a compiler probe hears no lint that it caps" {
+    const t = std.testing;
+    const Files = struct {
+        fn read(_: A, source: S) !S {
+            return source;
+        }
+    };
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Files.read };
+    for ([_]S{
+        "#![deny(overflowing_literals)] pub fn wide() -> u8 { 256 }",
+        "#![forbid(overflowing_literals)] pub fn wide() -> u8 { 256 }",
+        "pub trait T { fn f(mut x: u8); }",
+    }) |source| {
+        errdefer debug.print("{s}\n", .{source});
+        try t.expect(try run(a, &.{ "--crate-type=lib", source }, ctx) == .rejected);
+        try t.expect(try run(a, &.{ "--crate-type=lib", "--cap-lints=allow", source }, ctx) == .stdout);
+    }
+}
+
 test "rust.host a compiler probe needs the feature of what it uses" {
     const t = std.testing;
     const Files = struct {
@@ -1091,13 +1117,13 @@ test "rust.host a compiler probe needs the feature of what it uses" {
     }) |case| {
         for ([_]bool{ false, true }) |enabled| {
             Files.text = if (enabled) try std.mem.concat(a, u8, &.{ "#![feature(m, f, k)] ", case[0] }) else case[0];
-            errdefer std.debug.print("{s}\n", .{Files.text});
+            errdefer debug.print("{s}\n", .{Files.text});
             const result = try run(a, &.{ "--crate-type=lib", "--edition=2021", "-" }, ctx);
             const feature = if (enabled) null else case[1];
             switch (result) {
                 .stdout => try t.expectEqual(null, feature),
                 .gap => |text| {
-                    std.debug.print("{s}\n", .{text});
+                    debug.print("{s}\n", .{text});
                     return error.UnexpectedProbeGap;
                 },
                 .rejected => |text| try t.expectStringStartsWith(

@@ -92,7 +92,8 @@ pub const Ruling = enum(u2) {
 };
 /// What is said of the lints of a package, before the attributes in its code.
 pub const Lints = union(enum) {
-    /// Somebody else maintains the package, so no lint speaks of it, whatever its code says.
+    /// No lint speaks of it, whatever its code says: somebody else maintains the package, or it is the source of a
+    /// compiler probe that caps its lints.
     capped,
     ruled: std.EnumArray(Lint, Ruling),
 
